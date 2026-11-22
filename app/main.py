@@ -86,6 +86,7 @@ async def main():
         settings.max_chat_ids,
         settings.max_ignore_chat_ids,
         debug=settings.debug,
+        proxy_url=settings.max_proxy,
     )
 
     tg_app = None

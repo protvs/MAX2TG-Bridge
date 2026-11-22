@@ -17,6 +17,7 @@ class Settings:
     reply_enabled: bool = False
     state_dir: str = "state"
     tg_allowed_user_id: int | None = None
+    max_proxy: str | None = None
 
 
 def load_settings() -> Settings:
@@ -60,4 +61,5 @@ def load_settings() -> Settings:
         reply_enabled=os.environ.get("REPLY_ENABLED", "").lower() in ("1", "true", "yes"),
         state_dir=os.environ.get("STATE_DIR") or "state",
         tg_allowed_user_id=allowed_user_id,
+        max_proxy=os.environ.get("MAX_PROXY") or None,
     )

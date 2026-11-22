@@ -1,8 +1,9 @@
 """Tests for disconnect notification throttling in app/max_listener.py."""
 
+import asyncio
 import pytest
 from datetime import datetime
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 from app.max_listener import create_max_client
 
@@ -182,3 +183,27 @@ class TestReconnectNotification:
         await client._on_ready_cb(snapshot)
         sender.send.assert_called_once()
         assert "восстановлено" in sender.send.call_args[0][0]
+
+    async def test_reconnect_backfill_respects_filters_and_deduplicates_live_messages(self):
+        sender = AsyncMock()
+        client = create_max_client("tok", "dev", sender, max_chat_ids="-1,-2", max_ignore_chat_ids="-2,0")
+        first = {"id": "live", "text": "Already delivered", "time": 96_000}
+        missed = {"id": "missed", "text": "Lost on reconnect", "time": 101_000}
+        client.fetch_history = AsyncMock(return_value=[first, missed])
+        received = AsyncMock()
+        client.on_message(received)
+        snapshot = {"profile": {"contact": {"id": 10}}, "chats": []}
+
+        await client._on_ready_cb(snapshot)
+        client.fetch_history.assert_not_called()
+        client.dispatch_message({"chatId": -1, "message": first})
+        await asyncio.sleep(0)
+        with patch("app.max_listener.time.time", return_value=100):
+            await client._on_disconnect_cb()
+        with patch("app.max_listener.time.time", return_value=105):
+            await client._on_disconnect_cb()
+        await client._on_ready_cb(snapshot)
+        await asyncio.sleep(0)
+
+        assert client.fetch_history.await_args_list == [call(-1, 95_000)]
+        assert [item.args[0].message_id for item in received.await_args_list] == ["live", "missed"]

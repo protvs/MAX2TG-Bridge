@@ -1,9 +1,10 @@
 import asyncio
 import logging
+import time
 from datetime import datetime
 from html import escape
 
-from app.max_client import FAVORITES_CHAT_ID, MaxClient, MaxMessage
+from app.max_client import FAVORITES_CHAT_ID, MaxClient, MaxMessage, OpCode
 from app.resolver import ContactResolver
 from app.tg_sender import TelegramSender
 
@@ -97,19 +98,16 @@ async def _send_attach(
     """Process and send a single attachment. Returns True if handled."""
     atype = attach.get("_type", "")
     log.info("Processing attach _type=%s keys=%s", atype, list(attach.keys()))
+    chat_id = msg.chat_id if msg else None
+    message_id = msg.message_id if msg else None
 
     if atype == "CONTROL" or atype == "WIDGET" or atype == "INLINE_KEYBOARD":
         return False
 
-    # MAX's newer client sends voice messages with `_type=UNSUPPORTED` plus an
-    # `audioId` + `token` (our ver=11 client doesn't speak its native AUDIO
-    # variant). Treat this shape as audio.
-    if atype == "UNSUPPORTED" and attach.get("audioId") is not None:
+    if atype in ("AUDIO", "UNSUPPORTED") and attach.get("audioId") is not None and not attach.get("url"):
         audio_id = attach.get("audioId")
         token = attach.get("token")
         duration = attach.get("duration", 0)
-        chat_id = msg.chat_id if msg else None
-        message_id = msg.message_id if msg else None
         url = None
         if chat_id is not None and message_id:
             url = await client.download_audio_url(
@@ -131,7 +129,7 @@ async def _send_attach(
     if atype == "PHOTO":
         url = _extract_photo_url(attach)
         if not url:
-            log.warning("PHOTO attach has no URL: %s", attach)
+            log.warning("PHOTO attach has no URL")
             return False
         data = await client.download_file(url)
         if data:
@@ -141,6 +139,24 @@ async def _send_attach(
         return True
 
     if atype == "VIDEO":
+        video_id = attach.get("videoId")
+        if video_id is not None and chat_id is not None and message_id:
+            response = await client.cmd(OpCode.GET_VIDEO_URL, {
+                "chatId": chat_id,
+                "videoId": video_id,
+                "messageId": message_id,
+                "token": attach.get("token"),
+            })
+            url = next(
+                (response[quality] for quality in ("MP4_1080", "MP4_720", "MP4_480",
+                                                    "MP4_360", "MP4_240", "MP4_144")
+                 if isinstance(response.get(quality), str) and response[quality]),
+                None,
+            )
+            if url:
+                data = await client.download_file(url, omit_origin=True)
+                if data and await sender.send_video(data, caption=header_text, message_thread_id=thread_id):
+                    return True
         thumb = attach.get("thumbnail")
         if thumb:
             data = await client.download_file(thumb)
@@ -154,6 +170,14 @@ async def _send_attach(
         name = attach.get("name", "file")
         size = attach.get("size", 0)
         token_url = _extract_file_url(attach)
+        file_id = attach.get("fileId")
+        if not token_url and file_id is not None and chat_id is not None and message_id:
+            response = await client.cmd(OpCode.GET_FILE_URL, {
+                "chatId": chat_id,
+                "fileId": file_id,
+                "messageId": message_id,
+            })
+            token_url = _extract_file_url(response)
         if token_url:
             data = await client.download_file(token_url)
             if data:
@@ -221,6 +245,16 @@ async def _send_attach(
         await sender.send(text, message_thread_id=thread_id)
         return True
 
+    if atype == "POLL":
+        title = attach.get("title") or "Опрос"
+        options = [answer["text"] for answer in (attach.get("answers") or [])
+                   if isinstance(answer, dict) and isinstance(answer.get("text"), str)
+                   and answer["text"].strip()]
+        if len(options) >= 2 and await sender.send_poll(title, options, message_thread_id=thread_id):
+            return True
+        await sender.send(f"{header_text}\n<i>[опрос: {escape(title)}]</i>", message_thread_id=thread_id)
+        return True
+
     log.info("Unknown attach type %s, sending as info", atype)
     await sender.send(f"{header_text}\n<i>[вложение: {escape(atype or 'unknown')}]</i>", message_thread_id=thread_id)
     return True
@@ -241,6 +275,13 @@ async def _handle_linked_message(
     fwd_sender_id = inner.get("sender") or link.get("sender")
     fwd_text = inner.get("text", "") or link.get("text", "")
     fwd_attaches = inner.get("attaches") or link.get("attaches") or []
+    source_chat = link.get("chatId")
+    if source_chat is None and msg:
+        source_chat = msg.chat_id
+    source_message = MaxMessage(
+        chat_id=source_chat,
+        message_id=str(inner.get("id") or link.get("messageId") or ""),
+    )
 
     fwd_sender_label = ""
     if fwd_sender_id:
@@ -270,7 +311,7 @@ async def _handle_linked_message(
                 text_sent = True
             else:
                 cap = full_header
-            await _send_attach(attach, client, sender, cap, thread_id=thread_id, msg=msg)
+            await _send_attach(attach, client, sender, cap, thread_id=thread_id, msg=source_message)
 
         if fwd_text and not text_sent:
             await sender.send(f"{full_header}\n{escape(fwd_text)}", message_thread_id=thread_id)
@@ -295,6 +336,7 @@ def create_max_client(
     max_chat_ids: str | None = None,
     max_ignore_chat_ids: str | None = None,
     debug: bool = False,
+    proxy_url: str | None = None,
 ) -> MaxClient:
     client = MaxClient(
         token=max_token,
@@ -302,12 +344,14 @@ def create_max_client(
         debug=debug,
         chat_ids=max_chat_ids,
         ignore_chat_ids=max_ignore_chat_ids,
+        proxy_url=proxy_url,
     )
     resolver = ContactResolver(client=client)
     # Expose for tg_handler commands like /profile.
     client.resolver = resolver
 
     _first_connect = True
+    _reconnect_since: int | None = None
     _notif_count = 0
     _last_notif_time: datetime | None = None
 
@@ -323,7 +367,9 @@ def create_max_client(
 
     @client.on_ready
     async def handle_ready(snapshot: dict):
-        nonlocal _first_connect
+        nonlocal _first_connect, _reconnect_since
+        first_connect = _first_connect
+        _first_connect = False
         participant_ids = resolver.load_snapshot(snapshot)
 
         if participant_ids:
@@ -334,16 +380,26 @@ def create_max_client(
             log.info("Known chats: %s", resolver.chats)
             log.info("Known users: %s", resolver.users)
 
-        if not _first_connect:
+        if not first_connect:
             await sender.send("✅ <b>Max:</b> соединение восстановлено")
+            if _reconnect_since is not None:
+                known_chats = client.chat_ids or resolver.chats_raw
+                for chat_id in dict.fromkeys([*known_chats, FAVORITES_CHAT_ID]):
+                    if not client.allows_chat(chat_id):
+                        continue
+                    for message in await client.fetch_history(chat_id, _reconnect_since):
+                        client.dispatch_message({"chatId": chat_id, "message": message})
+                _reconnect_since = None
         else:
             chat_count = len(resolver.chats)
             await sender.send(f"✅ <b>Max:</b> подключён | чатов: {chat_count}")
-        _first_connect = False
 
     @client.on_disconnect
     async def handle_disconnect():
-        nonlocal _notif_count, _last_notif_time
+        nonlocal _notif_count, _last_notif_time, _reconnect_since
+        if not _first_connect and _reconnect_since is None:
+            # Include messages already in flight at the moment the socket died.
+            _reconnect_since = int((time.time() - client.RECONNECT_SEC) * 1000)
         if not _can_notify():
             log.info("Disconnect notification suppressed (throttle)")
             return

@@ -3,7 +3,7 @@ import io
 import logging
 
 from telegram import Bot, InputFile
-from telegram.constants import ParseMode
+from telegram.constants import ParseMode, PollLimit
 from telegram.error import RetryAfter, TimedOut
 from telegram.request import HTTPXRequest
 
@@ -183,9 +183,9 @@ class TelegramSender:
         )
 
     async def send_video(self, data: bytes, caption: str = "", filename: str = "video.mp4",
-                         message_thread_id: int | None = None) -> None:
+                         message_thread_id: int | None = None) -> bool:
         caption = self._truncate_caption(caption)
-        await self._retry(
+        result = await self._retry(
             lambda: self._bot.send_video(
                 chat_id=self._chat_id,
                 video=InputFile(io.BytesIO(data), filename=filename),
@@ -194,6 +194,21 @@ class TelegramSender:
                 message_thread_id=message_thread_id,
             )
         )
+        return result is not None
+
+    async def send_poll(self, question: str, options: list[str],
+                        message_thread_id: int | None = None) -> bool:
+        result = await self._retry(
+            lambda: self._bot.send_poll(
+                chat_id=self._chat_id,
+                question=question[:PollLimit.MAX_QUESTION_LENGTH],
+                options=[option[:PollLimit.MAX_OPTION_LENGTH]
+                         for option in options[:PollLimit.MAX_OPTION_NUMBER]],
+                is_anonymous=False,
+                message_thread_id=message_thread_id,
+            )
+        )
+        return result is not None
 
     async def send_voice(self, data: bytes, caption: str = "",
                          message_thread_id: int | None = None) -> None:

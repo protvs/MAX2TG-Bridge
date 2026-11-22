@@ -8,14 +8,18 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Any
+from urllib.parse import urlsplit
 
 import aiohttp
+from aiohttp_socks import ProxyConnector
+
+from app.max_protocol import decode_frame, encode_frame, profile_contact
 
 log = logging.getLogger(__name__)
 
 DEBUG_DIR = "debug"
 FAVORITES_CHAT_ID = 0
-_APP_VERSION = "26.10.7"
+_APP_VERSION = "26.11.9"
 
 
 def _log_task_exception(task: "asyncio.Task") -> None:
@@ -24,18 +28,18 @@ def _log_task_exception(task: "asyncio.Task") -> None:
         log.exception("Unhandled exception in background task", exc_info=task.exception())
 
 _USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "Mozilla/5.0 (X11; Linux x86_64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/131.0.0.0 Safari/537.36"
+    "Chrome/152.0.0.0 Safari/537.36"
 )
 
 _BROWSER_HEADERS = {
     "User-Agent": _USER_AGENT,
     "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
     "Accept-Encoding": "gzip, deflate, br, zstd",
-    "sec-ch-ua": '"Chromium";v="131", "Google Chrome";v="131", "Not?A_Brand";v="99"',
+    "sec-ch-ua": '"Chromium";v="152", "Google Chrome";v="152", "Not?A_Brand";v="99"',
     "sec-ch-ua-mobile": "?0",
-    "sec-ch-ua-platform": '"Windows"',
+    "sec-ch-ua-platform": '"Linux"',
 }
 
 _WS_HEADERS = {
@@ -59,6 +63,15 @@ _HTTP_HEADERS = {
     "Accept-Encoding": "gzip, deflate",
 }
 
+_HTTP_HEADERS_NO_ORIGIN = {k: v for k, v in _HTTP_HEADERS.items() if k != "Origin"}
+
+
+def _url_host(url: str) -> str:
+    try:
+        return urlsplit(url).hostname or "<unknown host>"
+    except ValueError:
+        return "<invalid URL>"
+
 
 class OpCode(IntEnum):
     HEARTBEAT_PING = 1
@@ -71,12 +84,15 @@ class OpCode(IntEnum):
     CONTACT_GET = 32
     CONTACT_PRESENCE = 35
     CHAT_GET = 48
+    GET_MESSAGES = 49
     SEND_MESSAGE = 64
     ATTACH_TYPING = 65        # "I'm uploading <type> in this chat"
     EDIT_MESSAGE = 67
     PHOTO_UPLOAD_URL = 80     # get URL for photo upload
+    GET_VIDEO_URL = 83
     AUDIO_UPLOAD_URL = 86     # get URL for voice/audio upload (experimental)
     FILE_UPLOAD_URL = 87      # get URL for file upload
+    GET_FILE_URL = 88
     DISPATCH = 128
     UPLOAD_READY = 136        # server says an uploaded file/video is processed
 
@@ -96,7 +112,7 @@ class MaxMessage:
 
 
 class MaxClient:
-    WS_URL = "wss://ws-api.oneme.ru/websocket"
+    WS_URL = "wss://api.oneme.ru/websocket"
     HEARTBEAT_SEC = 30
     RECONNECT_SEC = 5
     MESSAGE_DEDUPE_TTL_SEC = 24 * 60 * 60
@@ -111,10 +127,12 @@ class MaxClient:
         chat_ids: str | None = None,
         ignore_chat_ids: str | None = None,
         debug: bool = False,
+        proxy_url: str | None = None,
     ):
         self.token = token
         self.device_id = device_id
         self.debug = debug
+        self.proxy_url = proxy_url
         self.chat_ids = self._parse_chat_ids(chat_ids, "MAX_CHAT_IDS")
         self.ignore_chat_ids = self._parse_chat_ids(
             ignore_chat_ids, "MAX_IGNORE_CHAT_IDS"
@@ -125,10 +143,12 @@ class MaxClient:
         self._my_id = None
         self._on_ready_cb = None
         self._on_message_cb = None
+        self._ready_task: asyncio.Task | None = None
         self._heartbeat_task: asyncio.Task | None = None
         self._session: aiohttp.ClientSession | None = None
         self._dispatch_counter = 0
         self._pending: dict[int, asyncio.Future] = {}
+        self._client_session_id = int(time.time() * 1000)
         self._file_pending: dict[int, asyncio.Future] = {}
         self._delivered_messages: OrderedDict[tuple[Any, str], float] = OrderedDict()
         self._inflight_messages: set[tuple[Any, str]] = set()
@@ -150,14 +170,15 @@ class MaxClient:
                 f"{env_name} must contain comma-separated integer chat IDs"
             ) from exc
 
-    def _should_dispatch_message(self, msg: MaxMessage | None) -> bool:
-        if msg is None:
+    def allows_chat(self, chat_id) -> bool:
+        if chat_id is None or chat_id in self.ignore_chat_ids:
             return False
-        if msg.chat_id in self.ignore_chat_ids:
-            return False
-        if msg.chat_id == FAVORITES_CHAT_ID:
+        if chat_id == FAVORITES_CHAT_ID:
             return True
-        return not self.chat_ids or msg.chat_id in self.chat_ids
+        return not self.chat_ids or chat_id in self.chat_ids
+
+    def _should_dispatch_message(self, msg: MaxMessage | None) -> bool:
+        return msg is not None and self.allows_chat(msg.chat_id)
 
     def _message_dedupe_key(self, msg: MaxMessage) -> tuple[Any, str] | None:
         if not msg.message_id:
@@ -259,38 +280,63 @@ class MaxClient:
 
     # ── transport ──────────────────────────────────────────────────
 
-    async def _send(self, opcode: int, payload: dict) -> int:
-        if not self._ws or self._ws.closed:
+    async def _send(self, opcode: int, payload: dict, future: asyncio.Future | None = None) -> int:
+        ws = self._ws
+        if ws is None or ws.closed:
             return -1
-        seq = self._seq
-        pkt = {
-            "ver": 11,
-            "cmd": 0,
-            "seq": seq,
-            "opcode": opcode,
-            "payload": payload,
-        }
-        self._seq += 1
-        raw = json.dumps(pkt, ensure_ascii=False)
-        log.debug(">>> SEND op=%d seq=%d | %s", opcode, seq, raw[:800])
-        await self._ws.send_str(raw)
+        for _ in range(65536):
+            seq = self._seq
+            self._seq = (seq + 1) & 0xFFFF
+            if seq not in self._pending:
+                break
+        else:
+            raise RuntimeError("No free MAX request IDs")
+        frame = encode_frame(0, seq, opcode, payload)
+        if future is not None:
+            self._pending[seq] = future
+        log.debug(">>> SEND op=%d seq=%d (%d bytes)", opcode, seq, len(frame))
+        try:
+            await ws.send_bytes(frame)
+        except (Exception, asyncio.CancelledError):
+            if future is not None and self._pending.get(seq) is future:
+                self._pending.pop(seq)
+            raise
         return seq
 
     async def cmd(self, opcode: int, payload: dict, timeout: float = 10) -> dict:
         """Send a request and wait for the response (cmd=1 with same seq)."""
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict] = loop.create_future()
-        seq = await self._send(opcode, payload)
+        seq = await self._send(opcode, payload, future=fut)
         if seq < 0:
             return {}
-        self._pending[seq] = fut
         try:
             return await asyncio.wait_for(fut, timeout=timeout)
         except asyncio.TimeoutError:
             log.warning("cmd timeout: op=%d seq=%d", opcode, seq)
             return {}
         finally:
-            self._pending.pop(seq, None)
+            if self._pending.get(seq) is fut:
+                self._pending.pop(seq)
+
+    def _hello_payload(self) -> dict:
+        return {
+            "deviceId": self.device_id,
+            "userAgent": {
+                "deviceType": "WEB",
+                "pushDeviceType": "WEBPUSH",
+                "locale": "ru",
+                "deviceLocale": "ru",
+                "osVersion": "Linux",
+                "deviceName": "Google Chrome 152.0",
+                "headerUserAgent": _USER_AGENT,
+                "isPwa": False,
+                "appVersion": _APP_VERSION,
+                "screen": "1920x1080 1.0x",
+                "timezone": "Europe/Moscow",
+            },
+            "clientSessionId": self._client_session_id,
+        }
 
     async def _heartbeat_loop(self):
         while True:
@@ -306,11 +352,15 @@ class MaxClient:
 
     # ── main loop ──────────────────────────────────────────────────
 
+    def _http_session(self) -> aiohttp.ClientSession:
+        connector = ProxyConnector.from_url(self.proxy_url) if self.proxy_url else None
+        return aiohttp.ClientSession(headers=_BROWSER_HEADERS, connector=connector)
+
     async def run(self):
         if self.debug:
             os.makedirs(DEBUG_DIR, exist_ok=True)
 
-        async with aiohttp.ClientSession(headers=_BROWSER_HEADERS) as session:
+        async with self._http_session() as session:
             self._session = session
             while True:
                 try:
@@ -324,31 +374,24 @@ class MaxClient:
                         self._pending.clear()
 
                         log.info("Connected. Sending handshake (appVersion=%s)...", _APP_VERSION)
-                        await self._send(
-                            OpCode.HANDSHAKE,
-                            {
-                                "deviceId": self.device_id,
-                                "userAgent": {
-                                    "deviceType": "WEB",
-                                    "deviceName": "Chrome 131.0.0.0",
-                                    "appVersion": _APP_VERSION,
-                                },
-                            },
-                        )
+                        await self._send(OpCode.HANDSHAKE, self._hello_payload())
 
                         self._heartbeat_task = asyncio.create_task(
                             self._heartbeat_loop()
                         )
 
                         async for msg in ws:
-                            if msg.type == aiohttp.WSMsgType.TEXT:
-                                await self._handle(json.loads(msg.data))
+                            if msg.type == aiohttp.WSMsgType.BINARY:
+                                await self._handle(decode_frame(msg.data))
+                            elif msg.type == aiohttp.WSMsgType.TEXT:
+                                log.warning("Ignoring unexpected text WebSocket frame")
                             elif msg.type in (
                                 aiohttp.WSMsgType.CLOSED,
                                 aiohttp.WSMsgType.ERROR,
                             ):
                                 log.warning("WebSocket closed/error: %s", msg.type)
                                 break
+                        log.info("MAX WebSocket closed (code=%s)", ws.close_code)
 
                 except Exception:
                     log.exception("Connection error")
@@ -358,10 +401,17 @@ class MaxClient:
                     self._ws = None
                     if self._heartbeat_task:
                         self._heartbeat_task.cancel()
+                    if self._ready_task:
+                        self._ready_task.cancel()
+                        self._ready_task = None
                     for fut in self._pending.values():
                         if not fut.done():
                             fut.cancel()
                     self._pending.clear()
+                    for fut in self._file_pending.values():
+                        if not fut.done():
+                            fut.cancel()
+                    self._file_pending.clear()
 
                 if self._on_disconnect_cb:
                     try:
@@ -393,14 +443,10 @@ class MaxClient:
             fut = self._pending.pop(seq)
             if not fut.done():
                 fut.set_result({"_max_error": payload})
-            log.warning("<<< ERROR op=%-4s seq=%s | %s", op, seq, payload)
+            log.warning("<<< ERROR op=%-4s seq=%s | code=%s", op, seq, payload.get("error"))
 
         # server-initiated events — not a reply to one of our requests
         else:
-            payload_preview = json.dumps(payload, ensure_ascii=False)
-            if len(payload_preview) > 3000:
-                payload_preview = payload_preview[:3000] + "…"
-
             if op == OpCode.HANDSHAKE and cmd == 1:
                 log.info("Handshake OK → sending auth token...")
                 await self._send(
@@ -413,14 +459,16 @@ class MaxClient:
                 )
 
             elif op == OpCode.AUTH_SNAPSHOT and cmd == 1:
-                self._my_id = payload.get("profile", {}).get("id")
+                self._my_id = profile_contact(payload).get("id")
                 self._authorized = True
                 log.info("Authorized! my_id=%s", self._my_id)
                 if self.debug:
                     self._dump_json("snapshot.json", payload)
 
                 if self._on_ready_cb:
-                    await self._on_ready_cb(payload)
+                    # The callback issues RPCs whose replies this loop must read.
+                    self._ready_task = asyncio.create_task(self._on_ready_cb(payload))
+                    self._ready_task.add_done_callback(_log_task_exception)
 
             elif op == OpCode.DISPATCH:
                 self._dispatch_counter += 1
@@ -429,20 +477,7 @@ class MaxClient:
                         f"dispatch_{self._dispatch_counter:04d}.json", payload
                     )
 
-                if self._on_message_cb:
-                    msg = self._parse_message(payload)
-                    if self._should_dispatch_message(msg):
-                        if not self._can_start_message(msg):
-                            log.info(
-                                "Skipping duplicate MAX message: chat=%s message_id=%s",
-                                msg.chat_id,
-                                msg.message_id,
-                            )
-                        else:
-                            task = asyncio.create_task(
-                                self._run_message_callback(msg)
-                            )
-                            task.add_done_callback(_log_task_exception)
+                self.dispatch_message(payload)
 
             elif op == OpCode.UPLOAD_READY:
                 # Server confirms an uploaded file/video finished server-side processing.
@@ -451,13 +486,29 @@ class MaxClient:
                     fut = self._file_pending.pop(int(file_id), None)
                     if fut and not fut.done():
                         fut.set_result(payload)
-                log.debug("UPLOAD_READY op=136: %s", payload)
+                log.debug("UPLOAD_READY op=136: fileId=%s", file_id)
 
             elif op in (OpCode.HEARTBEAT_PING,):
                 log.debug("Heartbeat op=%s", op)
 
-            elif cmd not in (1, 3):
-                log.info("<<< EVENT op=%-4s cmd=%-3s | %s", op, cmd, payload_preview[:500])
+            elif cmd == 3:
+                log.warning("<<< ERROR op=%-4s seq=%s | code=%s", op, seq, payload.get("error"))
+
+            elif cmd != 1:
+                log.debug("<<< EVENT op=%-4s cmd=%-3s | fields=%s", op, cmd, list(payload))
+
+    def dispatch_message(self, payload: dict) -> None:
+        if not self._on_message_cb:
+            return
+        msg = self._parse_message(payload)
+        if not self._should_dispatch_message(msg) or payload["message"].get("updateTime") is not None:
+            return
+        if not self._can_start_message(msg):
+            log.info("Skipping duplicate MAX message: chat=%s message_id=%s",
+                     msg.chat_id, msg.message_id)
+            return
+        task = asyncio.create_task(self._run_message_callback(msg))
+        task.add_done_callback(_log_task_exception)
 
     # ── WebSocket RPC: fetch contacts ──────────────────────────────
 
@@ -531,11 +582,11 @@ class MaxClient:
         """
         resp = await self.cmd(OpCode.PHOTO_UPLOAD_URL, {"count": 1})
         if not resp or "_max_error" in resp:
-            log.error("Photo upload URL request failed: %s", resp)
+            log.error("Photo upload URL request failed")
             return None
         url = resp.get("url")
         if not url:
-            log.error("Photo upload response missing 'url': %s", resp)
+            log.error("Photo upload response missing 'url'")
             return None
 
         if chat_id is not None:
@@ -549,12 +600,12 @@ class MaxClient:
 
         photos = body.get("photos") or {}
         if not photos:
-            log.error("Photo upload OK but no 'photos' in response: %s", body)
+            log.error("Photo upload OK but no 'photos' in response")
             return None
         first = next(iter(photos.values()))
         token = first.get("token") if isinstance(first, dict) else None
         if not token:
-            log.error("Photo upload response missing token: %s", body)
+            log.error("Photo upload response missing token")
             return None
         return {"_type": "PHOTO", "photoToken": token}
 
@@ -567,9 +618,23 @@ class MaxClient:
         ``not.found`` for chat-namespace lookup.
         """
         resp = await self.cmd(57, {"link": link})
-        log.info("open_by_link(%s) → %s",
-                 link[:60], str(resp)[:300] if resp else resp)
+        log.info("open_by_link(%s) → fields=%s", _url_host(link), list(resp))
         return resp
+
+    async def fetch_history(self, chat_id, since_ms: int) -> list[dict]:
+        response = await self.cmd(OpCode.GET_MESSAGES, {
+            "chatId": chat_id,
+            "from": since_ms,
+            "forward": 20,
+            "backward": 0,
+            "getMessages": True,
+        })
+        return [
+            message for message in response.get("messages") or []
+            if isinstance(message, dict)
+            and isinstance(message.get("time"), int)
+            and message["time"] >= since_ms
+        ]
 
     async def download_audio_url(self, audio_id, chat_id, message_id,
                                   token: str | None = None) -> str | None:
@@ -598,7 +663,7 @@ class MaxClient:
         for url in candidates:
             ok = await self._probe_audio_url(url)
             if ok:
-                log.info("download_audio_url: found audio at %s", url[:80])
+                log.info("download_audio_url: found audio at %s", _url_host(url))
                 return url
 
         # Last cheap try: maybe the audio is stored in the same backend as
@@ -609,13 +674,12 @@ class MaxClient:
         except (TypeError, ValueError):
             audio_id_int = None
         if audio_id_int is not None and chat_id is not None and message_id:
-            resp = await self.cmd(88, {
+            resp = await self.cmd(OpCode.GET_FILE_URL, {
                 "fileId": audio_id_int,
                 "chatId": chat_id,
                 "messageId": str(message_id),
             })
-            log.info("download_audio_url op=88(file-as-audio) → %s",
-                     str(resp)[:400] if resp else resp)
+            log.debug("download_audio_url op=88(file-as-audio) → fields=%s", list(resp))
             if resp and "_max_error" not in resp:
                 url = resp.get("url")
                 if isinstance(url, str) and url.startswith("http"):
@@ -629,7 +693,7 @@ class MaxClient:
         session = getattr(self, "_session", None)
         close_after = False
         if session is None or session.closed:
-            session = aiohttp.ClientSession(headers=_BROWSER_HEADERS)
+            session = self._http_session()
             close_after = True
         try:
             async with session.get(
@@ -638,15 +702,15 @@ class MaxClient:
             ) as resp:
                 ct = resp.headers.get("Content-Type", "")
                 log.info("probe %s → HTTP %d, Content-Type=%s",
-                          url[:80], resp.status, ct)
+                          _url_host(url), resp.status, ct)
                 if resp.status != 200:
                     return False
                 # Reject obviously-HTML responses (error/redirect pages).
                 if "text/html" in ct.lower():
                     return False
                 return True
-        except Exception:
-            log.exception("probe error for %s", url[:80])
+        except Exception as exc:
+            log.warning("Audio probe failed at %s (%s)", _url_host(url), type(exc).__name__)
             return False
         finally:
             if close_after:
@@ -683,17 +747,17 @@ class MaxClient:
         """
         resp = await self.cmd(OpCode.FILE_UPLOAD_URL, {"count": 1})
         if not resp or "_max_error" in resp:
-            log.error("File upload URL request failed: %s", resp)
+            log.error("File upload URL request failed")
             return None
         info_list = resp.get("info") or []
         if not info_list:
-            log.error("File upload response missing 'info': %s", resp)
+            log.error("File upload response missing 'info'")
             return None
         info = info_list[0]
         url = info.get("url")
         file_id = info.get("fileId")
         if not url or file_id is None:
-            log.error("File upload info missing url/fileId: %s", info)
+            log.error("File upload info missing url/fileId")
             return None
 
         if chat_id is not None:
@@ -706,19 +770,23 @@ class MaxClient:
         fut: asyncio.Future = loop.create_future()
         self._file_pending[int(file_id)] = fut
 
-        ok = await self._http_upload(url, data, filename, mimetype,
-                                      expect_json=False)
-        if not ok:
-            self._file_pending.pop(int(file_id), None)
-            return None
-
         try:
+            if not await self._http_upload(url, data, filename, mimetype, expect_json=False):
+                return None
+            if fut.cancelled():
+                return None
             await asyncio.wait_for(fut, timeout=timeout)
         except asyncio.TimeoutError:
-            self._file_pending.pop(int(file_id), None)
             log.warning("File upload server processing timed out (fileId=%s)",
                         file_id)
             return None
+        except asyncio.CancelledError:
+            if fut.cancelled() and not asyncio.current_task().cancelling():
+                return None
+            raise
+        finally:
+            if self._file_pending.get(int(file_id)) is fut:
+                self._file_pending.pop(int(file_id))
 
         return {"_type": attach_type, "fileId": file_id}
 
@@ -730,7 +798,7 @@ class MaxClient:
         session = getattr(self, "_session", None)
         close_after = False
         if session is None or session.closed:
-            session = aiohttp.ClientSession(headers=_BROWSER_HEADERS)
+            session = self._http_session()
             close_after = True
         try:
             form = aiohttp.FormData()
@@ -740,45 +808,43 @@ class MaxClient:
                 timeout=aiohttp.ClientTimeout(total=120),
             ) as resp:
                 if resp.status != 200:
-                    body = (await resp.text())[:500]
-                    log.error("Upload POST failed: HTTP %d — %s",
-                              resp.status, body)
+                    log.error("Upload POST failed: HTTP %d (%s)", resp.status, _url_host(url))
                     return None
                 if expect_json:
                     try:
                         return await resp.json()
                     except Exception:
-                        log.exception("Upload response is not JSON")
+                        log.warning("Upload response is not JSON (%s)", _url_host(url))
                         return None
                 # consume body to release connection
                 await resp.read()
                 return True
-        except Exception:
-            log.exception("Upload POST error: %s", url[:120])
+        except Exception as exc:
+            log.warning("Upload POST failed at %s (%s)", _url_host(url), type(exc).__name__)
             return None
         finally:
             if close_after:
                 await session.close()
 
-    async def download_file(self, url: str) -> bytes | None:
+    async def download_file(self, url: str, *, omit_origin: bool = False) -> bytes | None:
         """Download a file by URL, returning raw bytes or None on failure."""
         session = getattr(self, "_session", None)
         close_after = False
         if session is None or session.closed:
-            session = aiohttp.ClientSession(headers=_BROWSER_HEADERS)
+            session = self._http_session()
             close_after = True
         try:
             async with session.get(
-                url, headers=_HTTP_HEADERS,
+                url, headers=_HTTP_HEADERS_NO_ORIGIN if omit_origin else _HTTP_HEADERS,
                 timeout=aiohttp.ClientTimeout(total=120),
             ) as resp:
                 if resp.status == 200:
                     data = await resp.read()
-                    log.info("Downloaded %s (%d bytes)", url[:120], len(data))
+                    log.info("Downloaded from %s (%d bytes)", _url_host(url), len(data))
                     return data
-                log.warning("Download failed %s — HTTP %d", url[:120], resp.status)
-        except Exception:
-            log.exception("Download error: %s", url[:120])
+                log.warning("Download failed from %s — HTTP %d", _url_host(url), resp.status)
+        except Exception as exc:
+            log.warning("Download failed from %s (%s)", _url_host(url), type(exc).__name__)
         finally:
             if close_after:
                 await session.close()
@@ -794,7 +860,7 @@ class MaxClient:
         msg = MaxMessage(
             chat_id=payload.get("chatId"),
             sender_id=msg_body.get("sender"),
-            text=msg_body.get("text", ""),
+            text=msg_body.get("text") or "",
             timestamp=msg_body.get("time"),
             message_id=str(msg_body.get("id", "")),
             cid=msg_body.get("cid"),
@@ -815,7 +881,8 @@ class MaxClient:
         path = os.path.join(DEBUG_DIR, filename)
         try:
             with open(path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+                json.dump(data, f, ensure_ascii=False, indent=2,
+                          default=lambda value: f"<{type(value).__name__}>")
             log.info("Dumped %s (%d bytes)", path, os.path.getsize(path))
         except Exception:
             log.exception("Failed to dump %s", path)

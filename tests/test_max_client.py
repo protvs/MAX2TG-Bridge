@@ -1,12 +1,12 @@
 """Tests for app/max_client.py — OpCode enum and _parse_message."""
 
 import asyncio
-import json
 
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from app.max_client import MaxClient, MaxMessage, OpCode
+from app.max_protocol import decode_frame
 
 
 # ---------------------------------------------------------------------------
@@ -141,7 +141,7 @@ class TestHandshake:
         client = _make_client()
         ws = MagicMock()
         ws.closed = False
-        ws.send_str = AsyncMock()
+        ws.send_bytes = AsyncMock()
         ws.__aiter__.return_value = []
         connection = MagicMock()
         connection.__aenter__.return_value = ws
@@ -157,12 +157,77 @@ class TestHandshake:
             with pytest.raises(asyncio.CancelledError):
                 await client.run()
 
-        packet = json.loads(ws.send_str.await_args_list[0].args[0])
+        packet = decode_frame(ws.send_bytes.await_args_list[0].args[0])
         assert packet["opcode"] == OpCode.HANDSHAKE
         assert packet["payload"]["deviceId"] == "dev"
-        assert packet["payload"]["userAgent"]["appVersion"] == "26.10.7"
+        assert packet["payload"]["userAgent"]["appVersion"] == "26.11.9"
+        assert packet["payload"]["userAgent"]["headerUserAgent"] == session.ws_connect.call_args.kwargs["headers"]["User-Agent"]
+        assert isinstance(packet["payload"]["clientSessionId"], int)
         assert "appVersion" not in packet["payload"]
         await asyncio.gather(client._heartbeat_task, return_exceptions=True)
+
+
+class TestBinaryConnection:
+    async def test_immediate_reply_is_not_lost_at_sequence_wrap(self):
+        client = _make_client()
+        client._ws = MagicMock(closed=False)
+        client._seq = 65535
+        seen = []
+
+        async def answer(data):
+            packet = decode_frame(data)
+            seen.append(packet["seq"])
+            await client._handle({**packet, "cmd": 1, "payload": {"ok": True}})
+
+        client._ws.send_bytes = AsyncMock(side_effect=answer)
+        assert await client.cmd(OpCode.CONTACT_GET, {}) == {"ok": True}
+        assert await client.cmd(OpCode.CONTACT_GET, {}) == {"ok": True}
+        assert seen == [65535, 0]
+        assert not client._pending
+
+    async def test_ready_can_issue_rpc_while_dispatcher_remains_free(self):
+        client = _make_client()
+        client._ws = MagicMock(closed=False, send_bytes=AsyncMock())
+        snapshot = {"profile": {"contact": {"id": 77}}, "chats": []}
+
+        @client.on_ready
+        async def on_ready(data):
+            assert data is snapshot
+            return await client.fetch_contacts([12])
+
+        await client._handle({"opcode": OpCode.AUTH_SNAPSHOT, "cmd": 1, "payload": snapshot})
+        await asyncio.sleep(0)
+        packet = decode_frame(client._ws.send_bytes.await_args.args[0])
+        assert packet["opcode"] == OpCode.CONTACT_GET
+        await client._handle({**packet, "cmd": 1, "payload": {"contacts": []}})
+        assert await client._ready_task == {"contacts": []}
+        assert client._parse_message({"chatId": 0, "message": {"sender": 77}}).is_self
+        assert client.is_connected
+
+    async def test_filters_and_deduplication_apply_to_binary_dispatch(self):
+        client = MaxClient("tok", "dev", chat_ids="-1,-2", ignore_chat_ids="-2,0")
+        received = AsyncMock()
+        client.on_message(received)
+        for chat_id, message_id, extra in (
+            (-2, "ignored", {}), (0, "ignored favorite", {}), (-3, "not allowed", {}),
+            (-1, "edited", {"updateTime": 42}), (-1, "delivered", {}), (-1, "delivered", {}),
+        ):
+            await client._handle({
+                "opcode": OpCode.DISPATCH, "cmd": 0,
+                "payload": {"chatId": chat_id, "message": {"id": message_id, "text": "test", **extra}},
+            })
+        await asyncio.sleep(0)
+        received.assert_awaited_once()
+        assert received.await_args.args[0].message_id == "delivered"
+
+    async def test_auth_payload_not_logged(self, caplog):
+        client = MaxClient("test-max-secret", "test-device")
+        client._ws = MagicMock(closed=False, send_bytes=AsyncMock())
+        with caplog.at_level("DEBUG"):
+            await client._handle({"opcode": OpCode.HANDSHAKE, "cmd": 1, "payload": {}})
+        assert "test-max-secret" not in caplog.text
+        login = decode_frame(client._ws.send_bytes.await_args.args[0])
+        assert login["payload"]["token"] == "test-max-secret"
 
 
 class TestParseMessage:
@@ -323,7 +388,7 @@ class TestMaxClientInit:
         assert c._my_id is None
 
     def test_ws_url_constant(self):
-        assert MaxClient.WS_URL == "wss://ws-api.oneme.ru/websocket"
+        assert MaxClient.WS_URL == "wss://api.oneme.ru/websocket"
 
     def test_heartbeat_sec_constant(self):
         assert MaxClient.HEARTBEAT_SEC == 30

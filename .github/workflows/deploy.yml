@@ -39,6 +39,7 @@ jobs:
           MAX_TOKEN: ${{ secrets.MAX_TOKEN }}
           MAX_DEVICE_ID: ${{ vars.MAX_DEVICE_ID }}
           MAX_IGNORE_CHAT_IDS: ${{ vars.MAX_IGNORE_CHAT_IDS }}
+          MAX_PROXY: ${{ secrets.MAX_PROXY }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ vars.TG_CHAT_ID }}
           DEBUG: ${{ vars.DEBUG || 'false' }}
@@ -50,7 +51,7 @@ jobs:
           : "${MAX_DEVICE_ID:?MAX_DEVICE_ID is required}"
           : "${TG_BOT_TOKEN:?TG_BOT_TOKEN is required}"
           : "${TG_CHAT_ID:?TG_CHAT_ID is required}"
-          for key in MAX_TOKEN MAX_DEVICE_ID MAX_IGNORE_CHAT_IDS TG_BOT_TOKEN TG_CHAT_ID DEBUG REPLY_ENABLED; do
+          for key in MAX_TOKEN MAX_DEVICE_ID MAX_IGNORE_CHAT_IDS MAX_PROXY TG_BOT_TOKEN TG_CHAT_ID DEBUG REPLY_ENABLED; do
             value=${!key}
             [[ $value != *$'\n'* && $value != *$'\r'* ]] || exit 1
             printf '%s=%s\n' "$key" "$value"

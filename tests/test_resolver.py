@@ -103,6 +103,18 @@ class TestLoadSnapshot:
         resolver.load_snapshot(snapshot)
         assert resolver._my_id == 42
 
+    def test_binary_snapshot_loads_own_contact(self):
+        resolver = ContactResolver()
+
+        resolver.load_snapshot({
+            "profile": {"contact": {"id": 42, "names": [{"firstName": "Me"}]}},
+            "chats": [{"id": 100, "type": "DIALOG", "participants": {"42": {}, "66": {}}}],
+        })
+
+        assert resolver.my_id == 42
+        assert resolver.user_name(42) == "Me"
+        assert resolver.chat_name(100) == "DM:66"
+
     def test_own_name_populated(self):
         resolver = self._make_resolver()
         snapshot = {

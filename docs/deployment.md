@@ -20,6 +20,7 @@ Add repository **Secrets** in **Settings -> Secrets and variables -> Actions**:
 | `VPS_SSH_KEY` | Dedicated private SSH key without a passphrase |
 | `VPS_KNOWN_HOSTS` | Verified host key entries; use `[host]:port` for a non-default port |
 | `MAX_TOKEN` | MAX session token |
+| `MAX_PROXY` | Optional SOCKS5 proxy URL for MAX; URL-encode any special characters in the credentials |
 | `TG_BOT_TOKEN` | Telegram bot token |
 
 Verify the SSH host key fingerprint against the VPS before saving it.
@@ -51,7 +52,7 @@ docker inspect "$(docker compose ps -q max2tg)" \
 
 ## Behavior
 
-Each deployment completely replaces `.env` with the seven application settings
+Each deployment completely replaces `.env` with the application settings
 listed above, with permissions `600`. Any additional settings in the old file
 are removed. Credentials are not baked into the image or printed in the log.
 Favorites always uses `chatId=0`; `MAX_FAVORITES_CHAT_ID` is not needed.
