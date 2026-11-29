@@ -140,14 +140,14 @@ class TelegramSender:
 
     # ── send methods ───────────────────────────────────────────────
 
-    async def send(self, text: str, message_thread_id: int | None = None) -> None:
+    async def send(self, text: str, message_thread_id: int | None = None) -> bool:
         if not text:
-            return
+            return False
 
         if len(text) > TG_MAX_LENGTH:
             text = text[: TG_MAX_LENGTH - 20] + "\n\n[...усечено]"
 
-        await self._retry(
+        result = await self._retry(
             lambda: self._bot.send_message(
                 chat_id=self._chat_id,
                 text=text,
@@ -155,6 +155,7 @@ class TelegramSender:
                 message_thread_id=message_thread_id,
             )
         )
+        return result is not None
 
     async def send_photo(self, data: bytes, caption: str = "", filename: str = "photo.jpg",
                          message_thread_id: int | None = None) -> None:

@@ -352,6 +352,7 @@ def create_max_client(
 
     _first_connect = True
     _reconnect_since: int | None = None
+    _disconnect_notified = False
     _notif_count = 0
     _last_notif_time: datetime | None = None
 
@@ -367,7 +368,7 @@ def create_max_client(
 
     @client.on_ready
     async def handle_ready(snapshot: dict):
-        nonlocal _first_connect, _reconnect_since
+        nonlocal _first_connect, _reconnect_since, _disconnect_notified
         first_connect = _first_connect
         _first_connect = False
         participant_ids = resolver.load_snapshot(snapshot)
@@ -380,23 +381,31 @@ def create_max_client(
             log.info("Known chats: %s", resolver.chats)
             log.info("Known users: %s", resolver.users)
 
-        if not first_connect:
-            await sender.send("✅ <b>Max:</b> соединение восстановлено")
-            if _reconnect_since is not None:
-                known_chats = client.chat_ids or resolver.chats_raw
-                for chat_id in dict.fromkeys([*known_chats, FAVORITES_CHAT_ID]):
-                    if not client.allows_chat(chat_id):
-                        continue
-                    for message in await client.fetch_history(chat_id, _reconnect_since):
-                        client.dispatch_message({"chatId": chat_id, "message": message})
-                _reconnect_since = None
-        else:
+        if _disconnect_notified:
+            # Claim the warning before awaiting Telegram so another ready callback cannot reuse it.
+            _disconnect_notified = False
+            restored = False
+            try:
+                restored = await sender.send("✅ <b>Max:</b> соединение восстановлено")
+            finally:
+                if not restored:
+                    _disconnect_notified = True
+        elif first_connect:
             chat_count = len(resolver.chats)
             await sender.send(f"✅ <b>Max:</b> подключён | чатов: {chat_count}")
 
+        if _reconnect_since is not None:
+            known_chats = client.chat_ids or resolver.chats_raw
+            for chat_id in dict.fromkeys([*known_chats, FAVORITES_CHAT_ID]):
+                if not client.allows_chat(chat_id):
+                    continue
+                for message in await client.fetch_history(chat_id, _reconnect_since):
+                    client.dispatch_message({"chatId": chat_id, "message": message})
+            _reconnect_since = None
+
     @client.on_disconnect
     async def handle_disconnect():
-        nonlocal _notif_count, _last_notif_time, _reconnect_since
+        nonlocal _notif_count, _last_notif_time, _reconnect_since, _disconnect_notified
         if not _first_connect and _reconnect_since is None:
             # Include messages already in flight at the moment the socket died.
             _reconnect_since = int((time.time() - client.RECONNECT_SEC) * 1000)
@@ -405,7 +414,8 @@ def create_max_client(
             return
         _notif_count += 1
         _last_notif_time = datetime.now()
-        await sender.send("⚠️ <b>Max:</b> соединение потеряно, переподключение...")
+        if await sender.send("⚠️ <b>Max:</b> соединение потеряно, переподключение..."):
+            _disconnect_notified = True
 
     @client.on_message
     async def handle_message(msg: MaxMessage):

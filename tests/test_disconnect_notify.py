@@ -1,4 +1,4 @@
-"""Tests for disconnect notification throttling in app/max_listener.py."""
+"""Tests for connection notifications in app/max_listener.py."""
 
 import asyncio
 import pytest
@@ -11,6 +11,7 @@ from app.max_listener import create_max_client
 def _make_client(sender=None):
     if sender is None:
         sender = AsyncMock()
+        sender.send.return_value = True
     return create_max_client(
         max_token="tok",
         max_device_id="dev",
@@ -173,16 +174,89 @@ class TestReconnectNotification:
         await client._on_ready_cb(snapshot)
         assert "2" in sender.send.call_args[0][0]
 
-    async def test_notification_sent_on_reconnect(self):
+    async def test_ready_without_disconnect_does_not_send_restored(self):
         client, sender = _make_client()
         snapshot = {"profile": {"id": 1, "names": []}, "chats": []}
-        # First connect
         await client._on_ready_cb(snapshot)
-        # Reconnect
         sender.send.reset_mock()
+
         await client._on_ready_cb(snapshot)
-        sender.send.assert_called_once()
-        assert "восстановлено" in sender.send.call_args[0][0]
+
+        sender.send.assert_not_awaited()
+
+    async def test_warning_and_recovery_are_sent_in_order_only_once(self):
+        client, sender = _make_client()
+        snapshot = {"profile": {"id": 1}, "chats": []}
+        await client._on_ready_cb(snapshot)
+        sender.send.reset_mock()
+
+        await client._on_disconnect_cb()
+        await client._on_ready_cb(snapshot)
+        await client._on_ready_cb(snapshot)
+
+        warning, recovery = sender.send.await_args_list
+        assert "потеряно" in warning.args[0]
+        assert "восстановлено" in recovery.args[0]
+
+    async def test_throttled_disconnect_still_backfills_without_recovery_notice(self):
+        client, sender = _make_client()
+        snapshot = {"profile": {"id": 1}, "chats": []}
+        client.fetch_history = AsyncMock(return_value=[])
+        await client._on_ready_cb(snapshot)
+
+        with patch("app.max_listener.datetime") as clock:
+            clock.now.return_value = datetime(2026, 4, 5, 10, 0)
+            await client._on_disconnect_cb()
+            await client._on_ready_cb(snapshot)
+            sender.send.reset_mock()
+            client.fetch_history.reset_mock()
+
+            clock.now.return_value = datetime(2026, 4, 5, 10, 30)
+            with patch("app.max_listener.time.time", return_value=100):
+                await client._on_disconnect_cb()
+            await client._on_ready_cb(snapshot)
+
+        sender.send.assert_not_awaited()
+        client.fetch_history.assert_awaited_once_with(0, 95_000)
+
+    async def test_failed_warning_does_not_send_restored(self):
+        client, sender = _make_client()
+        snapshot = {"profile": {"id": 1}, "chats": []}
+        await client._on_ready_cb(snapshot)
+        sender.send.return_value = False
+        await client._on_disconnect_cb()
+        sender.send.reset_mock()
+        sender.send.return_value = True
+
+        await client._on_ready_cb(snapshot)
+
+        sender.send.assert_not_awaited()
+
+    async def test_failed_recovery_leaves_warning_pending(self):
+        client, sender = _make_client()
+        snapshot = {"profile": {"id": 1}, "chats": []}
+        await client._on_ready_cb(snapshot)
+        await client._on_disconnect_cb()
+        sender.send.reset_mock()
+        sender.send.side_effect = [False, True]
+
+        await client._on_ready_cb(snapshot)
+        await client._on_ready_cb(snapshot)
+        await client._on_ready_cb(snapshot)
+
+        first_attempt, retry = sender.send.await_args_list
+        assert first_attempt == retry
+        assert "восстановлено" in retry.args[0]
+
+    async def test_startup_after_warning_reports_recovery(self):
+        client, sender = _make_client()
+        await client._on_disconnect_cb()
+        sender.send.reset_mock()
+
+        await client._on_ready_cb({"profile": {"id": 1}, "chats": []})
+
+        sender.send.assert_awaited_once()
+        assert "восстановлено" in sender.send.await_args.args[0]
 
     async def test_reconnect_backfill_respects_filters_and_deduplicates_live_messages(self):
         sender = AsyncMock()
