@@ -111,8 +111,13 @@ class MaxMessage:
     raw: dict = field(default_factory=dict)
 
 
+class _ConnectionSetupError(Exception):
+    pass
+
+
 class MaxClient:
     WS_URL = "wss://api.oneme.ru/websocket"
+    AUTH_TIMEOUT_SEC = 15
     HEARTBEAT_SEC = 30
     RECONNECT_SEC = 5
     MESSAGE_DEDUPE_TTL_SEC = 24 * 60 * 60
@@ -363,16 +368,18 @@ class MaxClient:
         async with self._http_session() as session:
             self._session = session
             while True:
+                auth_timeout = asyncio.timeout(None)
                 try:
                     log.info("Connecting to %s ...", self.WS_URL)
                     async with session.ws_connect(
                         self.WS_URL, headers=_WS_HEADERS
-                    ) as ws:
+                    ) as ws, auth_timeout:
                         self._ws = ws
                         self._authorized = False
                         self._seq = 0
                         self._pending.clear()
 
+                        auth_timeout.reschedule(asyncio.get_running_loop().time() + self.AUTH_TIMEOUT_SEC)
                         log.info("Connected. Sending handshake (appVersion=%s)...", _APP_VERSION)
                         await self._send(OpCode.HANDSHAKE, self._hello_payload())
 
@@ -383,6 +390,8 @@ class MaxClient:
                         async for msg in ws:
                             if msg.type == aiohttp.WSMsgType.BINARY:
                                 await self._handle(decode_frame(msg.data))
+                                if self._authorized and auth_timeout.when() is not None:
+                                    auth_timeout.reschedule(None)
                             elif msg.type == aiohttp.WSMsgType.TEXT:
                                 log.warning("Ignoring unexpected text WebSocket frame")
                             elif msg.type in (
@@ -393,8 +402,13 @@ class MaxClient:
                                 break
                         log.info("MAX WebSocket closed (code=%s)", ws.close_code)
 
+                except _ConnectionSetupError as exc:
+                    log.warning("%s", exc)
                 except Exception:
-                    log.exception("Connection error")
+                    if auth_timeout.expired():
+                        log.warning("MAX handshake/authorization timed out after %ss", self.AUTH_TIMEOUT_SEC)
+                    else:
+                        log.exception("Connection error")
 
                 finally:
                     self._authorized = False
@@ -429,6 +443,9 @@ class MaxClient:
         cmd = data.get("cmd")
         seq = data.get("seq")
         payload = data.get("payload", {})
+
+        if cmd == 3 and not self._authorized and op in (OpCode.HANDSHAKE, OpCode.AUTH_SNAPSHOT):
+            raise _ConnectionSetupError(f"MAX connection setup rejected: op={op} seq={seq} code={payload.get('error')}")
 
         # cmd=1 is a response to our request — resolve the pending future
         if cmd == 1 and seq in self._pending:

@@ -1,12 +1,13 @@
 """Tests for app/max_client.py — OpCode enum and _parse_message."""
 
 import asyncio
-
-import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+from aiohttp import WSMessage, WSMsgType
+
 from app.max_client import MaxClient, MaxMessage, OpCode
-from app.max_protocol import decode_frame
+from app.max_protocol import decode_frame, encode_frame
 
 
 # ---------------------------------------------------------------------------
@@ -164,6 +165,58 @@ class TestHandshake:
         assert packet["payload"]["userAgent"]["headerUserAgent"] == session.ws_connect.call_args.kwargs["headers"]["User-Agent"]
         assert isinstance(packet["payload"]["clientSessionId"], int)
         assert "appVersion" not in packet["payload"]
+        await asyncio.gather(client._heartbeat_task, return_exceptions=True)
+
+    @pytest.mark.parametrize("op", [OpCode.HANDSHAKE, OpCode.AUTH_SNAPSHOT])
+    @pytest.mark.parametrize("rejected", [True, False], ids=["rejected", "timeout"])
+    async def test_failed_setup_closes_open_socket_and_reconnects(self, op, rejected, caplog):
+        client = _make_client()
+        client.RECONNECT_SEC = 0.01
+        if not rejected:
+            client.AUTH_TIMEOUT_SEC = 0.02
+        on_disconnect = AsyncMock()
+        client.on_disconnect(on_disconnect)
+
+        def packet(cmd, seq, opcode, payload):
+            return WSMessage(WSMsgType.BINARY, encode_frame(cmd, seq, opcode, payload), "")
+
+        async def failed_frames():
+            if op == OpCode.AUTH_SNAPSHOT:
+                yield packet(1, 0, OpCode.HANDSHAKE, {})
+            if rejected:
+                yield packet(3, int(op == OpCode.AUTH_SNAPSHOT), op, {"error": "service.unavailable"})
+            await asyncio.Future()  # The server never closes the socket on failure.
+
+        async def recovered_frames():
+            yield packet(1, 0, OpCode.HANDSHAKE, {})
+            yield packet(1, 1, OpCode.AUTH_SNAPSHOT, {"profile": {"contact": {"id": 77}}})
+            yield packet(3, 2, OpCode.SEND_MESSAGE, {"error": "service.unavailable"})
+            await asyncio.sleep(0 if rejected else client.AUTH_TIMEOUT_SEC * 2)
+            assert client.is_connected
+            raise asyncio.CancelledError  # Stop a now healthy test connection.
+
+        connections = [MagicMock(), MagicMock()]
+        for connection, frames in zip(connections, (failed_frames, recovered_frames)):
+            ws = connection.__aenter__.return_value
+            ws.closed = False
+            ws.send_bytes = AsyncMock()
+            ws.__aiter__.side_effect = frames
+        session_context = MagicMock()
+        connect = MagicMock(side_effect=[*connections, asyncio.CancelledError()])
+        session_context.__aenter__.return_value = MagicMock(ws_connect=connect)
+
+        with patch.object(client, "_http_session", return_value=session_context):
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(client.run(), timeout=2)
+
+        connections[0].__aexit__.assert_awaited_once()
+        on_disconnect.assert_awaited_once()
+        assert connect.call_count == 2
+        if rejected:
+            assert f"MAX connection setup rejected: op={op}" in caplog.text
+            assert "code=service.unavailable" in caplog.text
+        else:
+            assert "MAX handshake/authorization timed out" in caplog.text
         await asyncio.gather(client._heartbeat_task, return_exceptions=True)
 
 
